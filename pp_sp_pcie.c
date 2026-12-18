@@ -105,6 +105,7 @@ static int pp_sp_cdev_open(struct inode *inode, struct file *filp) {
 static long pp_sp_cdev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg) {
 	u64 t0, t1, td;
 	u64 throughput_mbps;
+	long wait_rc;
 	struct pp_sp_tx_cmd_resp cmd_resp;
 
 	struct pp_sp_data *data = filp->private_data;
@@ -116,15 +117,19 @@ static long pp_sp_cdev_ioctl(struct file *filp, unsigned int cmd, unsigned long 
 
 	switch (cmd) {
 	case PP_SP_IOCTL_GET_BUFFER:
-		copy_to_user((void*)arg, data->dma_buffer_virt, PP_SP_BUFFER_SIZE);
+		if (copy_to_user((void*)arg, data->dma_buffer_virt, PP_SP_BUFFER_SIZE))
+			return -EFAULT;
 		break;
 	case PP_SP_IOCTL_SET_BUFFER:
-		copy_from_user(data->dma_buffer_virt, (void*)arg, PP_SP_BUFFER_SIZE);
+		if (copy_from_user(data->dma_buffer_virt, (void*)arg, PP_SP_BUFFER_SIZE))
+			return -EFAULT;
 		break;
 	case PP_SP_IOCTL_START_TX:
-		copy_from_user(&cmd_resp, (void*)arg, sizeof(struct pp_sp_tx_cmd_resp));
+		if (copy_from_user(&cmd_resp, (void*)arg, sizeof(struct pp_sp_tx_cmd_resp)))
+			return -EFAULT;
 
-		if ((cmd_resp.size_bytes & 3) || (cmd_resp.size_bytes == 0)) {
+		if ((cmd_resp.size_bytes & 3) || (cmd_resp.size_bytes == 0) ||
+		    (cmd_resp.size_bytes > PP_SP_BUFFER_SIZE)) {
 			return -EINVAL;
 		}
 
@@ -134,20 +139,29 @@ static long pp_sp_cdev_ioctl(struct file *filp, unsigned int cmd, unsigned long 
 		iowrite32(cmd_resp.size_bytes, data->bar2 + 0x28);
 		iowrite32(cmd_resp.dir_wr_rd_n << 31, data->bar2 + 0x2c);
 
+		/* Arm the completion before starting, so a fast interrupt is not lost. */
+		data->irq_flag = 0;
 		t0 = ktime_get_ns();
 		iowrite32(0x1, data->bar2 + 0x14);
-		data->irq_flag = 0;
 
-		wait_event_interruptible_timeout(data->irq_wq, data->irq_flag != 0,
-				msecs_to_jiffies(10000));
-		// TODO: check return value from wait_...
-
+		wait_rc = wait_event_interruptible_timeout(data->irq_wq,
+				data->irq_flag != 0, msecs_to_jiffies(10000));
 		data->irq_flag = 0;
+		/*
+		 * On timeout or a signal the transfer may still be running; report
+		 * it instead of returning a duration. -EINTR, not -ERESTARTSYS, so
+		 * the call is not restarted and the DMA started a second time.
+		 */
+		if (wait_rc == 0)
+			return -ETIMEDOUT;
+		if (wait_rc < 0)
+			return -EINTR;
 
 		t1 = ktime_get_ns();
 		td = t1 - t0;
 		cmd_resp.duration_ns = td;
-		copy_to_user((void*)arg, &cmd_resp, sizeof(struct pp_sp_tx_cmd_resp));
+		if (copy_to_user((void*)arg, &cmd_resp, sizeof(struct pp_sp_tx_cmd_resp)))
+			return -EFAULT;
 		throughput_mbps = cmd_resp.size_bytes * 1000ULL / td;
 		// printk(KERN_DEBUG MOD_NAME ": elapsed time = %lld us\n", td / 1000);
 		// printk(KERN_DEBUG MOD_NAME ": throughput = %lld MBps\n", throughput_mbps);
