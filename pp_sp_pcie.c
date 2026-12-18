@@ -171,10 +171,12 @@ int pp_sp_cdev_mmap(struct file *filp, struct vm_area_struct *vma) {
 	pr_debug(MOD_NAME ": mmap\n");
 
 	off = vma->vm_pgoff << PAGE_SHIFT;
+	if (off >= pci_resource_len(data->pdev, 0))
+		return -EINVAL;
+
 	phys = pci_resource_start(data->pdev, 0) + off;
 	vsize = vma->vm_end - vma->vm_start;
-	psize = pci_resource_end(data->pdev, 0) -
-		pci_resource_start(data->pdev, 0) + 1 - off;
+	psize = pci_resource_len(data->pdev, 0) - off;
 
 	if (vsize > psize)
 		return -EINVAL;
