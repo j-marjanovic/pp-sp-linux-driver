@@ -225,7 +225,7 @@ int pp_sp_probe(struct pci_dev *pdev, const struct pci_device_id *id) {
 	printk(KERN_DEBUG MOD_NAME ": pp_sp_probe\n");
 
 	data = kzalloc(sizeof(struct pp_sp_data), GFP_KERNEL);
-	if (IS_ERR(data)) {
+	if (!data) {
 		dev_err(dev, "Failed to allocate mem for internal data\n");
 		return -ENOMEM;
 	}
