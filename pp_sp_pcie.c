@@ -237,6 +237,7 @@ int pp_sp_probe(struct pci_dev *pdev, const struct pci_device_id *id) {
 	int rc;
 	struct pp_sp_data *data = NULL;
 	struct device *dev = &pdev->dev;
+	struct device *char_dev;
 
 	printk(KERN_DEBUG MOD_NAME ": pp_sp_probe\n");
 
@@ -256,55 +257,76 @@ int pp_sp_probe(struct pci_dev *pdev, const struct pci_device_id *id) {
 	rc = pci_enable_device(pdev);
 	if (unlikely(rc < 0)) {
 		dev_err(dev, "Failed to enable the device\n");
-		return rc;
-	}
-
-	pci_set_master(pdev);
-
-	rc = pci_enable_msi(pdev);
-	if (unlikely(rc < 0)) {
-		dev_err(dev, "pci_enable_msi failed\n");
-		goto fail_req_region;
-	}
-
-	rc = request_irq(pdev->irq, &pp_sp_isr, 0, MOD_NAME, data);
-	if (unlikely(rc < 0)) {
-		dev_err(dev, "request_irq failed\n");
-		goto fail_req_region;
+		goto fail_free_data;
 	}
 
 	rc = pci_request_region(pdev, 0, MOD_NAME);
 	if (unlikely(rc < 0)) {
 		dev_err(dev, "pci_request_region failed for bar 0\n");
-		goto fail_req_region;
+		goto fail_disable_device;
 	}
 
 	rc = pci_request_region(pdev, 2, MOD_NAME);
 	if (unlikely(rc < 0)) {
 		dev_err(dev, "pci_request_region failed for bar 2\n");
-		goto fail_req_region;
+		goto fail_release_bar0;
 	}
 
 	data->bar0_base = pci_resource_start(pdev, 0);
 	data->bar0_length = pci_resource_len(pdev, 0);
 	data->bar0 = ioremap(data->bar0_base, data->bar0_length);
+	if (!data->bar0) {
+		dev_err(dev, "ioremap failed for bar 0\n");
+		rc = -ENOMEM;
+		goto fail_release_bar2;
+	}
 
 	data->bar2_base = pci_resource_start(pdev, 2);
 	data->bar2_length = pci_resource_len(pdev, 2);
 	data->bar2 = ioremap(data->bar2_base, data->bar2_length);
+	if (!data->bar2) {
+		dev_err(dev, "ioremap failed for bar 2\n");
+		rc = -ENOMEM;
+		goto fail_unmap_bar0;
+	}
 
 	// DMA buffer
-	dma_set_coherent_mask(dev, DMA_BIT_MASK(64));
+	rc = dma_set_coherent_mask(dev, DMA_BIT_MASK(64));
+	if (rc) {
+		dev_err(dev, "dma_set_coherent_mask failed\n");
+		goto fail_unmap_bar2;
+	}
 	data->dma_buffer_virt = dma_alloc_coherent(dev, PP_SP_BUFFER_SIZE,
 			&data->dma_buffer_phys, GFP_KERNEL);
+	if (!data->dma_buffer_virt) {
+		dev_err(dev, "dma_alloc_coherent failed\n");
+		rc = -ENOMEM;
+		goto fail_unmap_bar2;
+	}
 	printk(KERN_DEBUG MOD_NAME ": DMA buffer virt = %p\n", data->dma_buffer_virt);
 	printk(KERN_DEBUG MOD_NAME ": DMA buffer phys = %llx\n", data->dma_buffer_phys);
+
+	// Bus mastering and the interrupt only once the BARs and buffer exist:
+	// the ISR writes to BAR2.
+	pci_set_master(pdev);
+
+	rc = pci_enable_msi(pdev);
+	if (unlikely(rc < 0)) {
+		dev_err(dev, "pci_enable_msi failed\n");
+		goto fail_clear_master;
+	}
+
+	rc = request_irq(pdev->irq, &pp_sp_isr, 0, MOD_NAME, data);
+	if (unlikely(rc < 0)) {
+		dev_err(dev, "request_irq failed\n");
+		goto fail_disable_msi;
+	}
 
 	// char device
 	rc = alloc_chrdev_region(&data->char_region, 0, 1, MOD_NAME);
 	if (rc < 0) {
 		dev_err(dev, "alloc_chrdev_region failed\n");
-		return rc;
+		goto fail_free_irq;
 	}
 
 	cdev_init(&data->cdev, &fops_user);
@@ -314,9 +336,13 @@ int pp_sp_probe(struct pci_dev *pdev, const struct pci_device_id *id) {
 		goto fail_unreg_ch_reg;
 	}
 
-
-	device_create(pp_sp_class, dev, data->char_region, NULL,
+	char_dev = device_create(pp_sp_class, dev, data->char_region, NULL,
 		MOD_NAME "_" "%s", pci_name(pdev));
+	if (IS_ERR(char_dev)) {
+		rc = PTR_ERR(char_dev);
+		dev_err(dev, "device_create failed\n");
+		goto fail_cdev_del;
+	}
 
 	return 0;
 
@@ -326,9 +352,35 @@ fail_cdev_del:
 fail_unreg_ch_reg:
 	unregister_chrdev_region(data->char_region, 1);
 
-fail_req_region:
+fail_free_irq:
+	free_irq(pdev->irq, data);
+
+fail_disable_msi:
+	pci_disable_msi(pdev);
+
+fail_clear_master:
 	pci_clear_master(pdev);
+	dma_free_coherent(dev, PP_SP_BUFFER_SIZE, data->dma_buffer_virt,
+			data->dma_buffer_phys);
+
+fail_unmap_bar2:
+	iounmap(data->bar2);
+
+fail_unmap_bar0:
+	iounmap(data->bar0);
+
+fail_release_bar2:
+	pci_release_region(pdev, 2);
+
+fail_release_bar0:
+	pci_release_region(pdev, 0);
+
+fail_disable_device:
 	pci_disable_device(pdev);
+
+fail_free_data:
+	dev_set_drvdata(dev, NULL);
+	kfree(data);
 	return rc;
 }
 
@@ -338,26 +390,30 @@ void pp_sp_remove(struct pci_dev *pdev) {
 
 	data = (struct pp_sp_data*)dev_get_drvdata(&pdev->dev);
 
+	device_destroy(pp_sp_class, data->char_region);
+	cdev_del(&data->cdev);
+	unregister_chrdev_region(data->char_region, 1);
+
 	free_irq(pdev->irq, data);
 	printk(KERN_DEBUG MOD_NAME ": interrupt count = %u\n",
 			atomic_read(&data->irq_count));
 
 	pci_disable_msi(pdev);
 
-	device_destroy(pp_sp_class, data->char_region);
-	cdev_del(&data->cdev);
-
+	// Stop bus mastering before the DMA buffer is freed.
+	pci_clear_master(pdev);
 	dma_free_coherent(&pdev->dev, PP_SP_BUFFER_SIZE, data->dma_buffer_virt,
 			data->dma_buffer_phys);
 
 	iounmap(data->bar0);
 	iounmap(data->bar2);
 	pci_release_regions(pdev);
-	pci_clear_master(pdev);
 	pci_disable_device(pdev);
 }
 
 static int __init pp_sp_init(void) {
+	int rc;
+
 	printk(KERN_INFO MOD_NAME ": pp_sp_init\n");
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
@@ -370,7 +426,11 @@ static int __init pp_sp_init(void) {
 		return PTR_ERR(pp_sp_class);
 	}
 
-	return pci_register_driver(&pci_drv);
+	rc = pci_register_driver(&pci_drv);
+	if (rc)
+		class_destroy(pp_sp_class);
+
+	return rc;
 }
 
 static void __exit pp_sp_exit(void) {
