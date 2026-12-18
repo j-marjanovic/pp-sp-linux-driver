@@ -29,6 +29,7 @@
 #include <linux/delay.h>
 #include <linux/ktime.h>
 #include <linux/uaccess.h>
+#include <linux/version.h>
 
 #include "pp_sp_pcie.h"
 
@@ -179,7 +180,11 @@ int pp_sp_cdev_mmap(struct file *filp, struct vm_area_struct *vma) {
 		return -EINVAL;
 
 	vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+	vm_flags_set(vma, VM_IO | VM_DONTEXPAND | VM_DONTDUMP);
+#else
 	vma->vm_flags |= VM_IO | VM_DONTEXPAND | VM_DONTDUMP;
+#endif
 
 	rc = io_remap_pfn_range(vma, vma->vm_start, phys >> PAGE_SHIFT,
 			vsize, vma->vm_page_prot);
@@ -339,7 +344,11 @@ void pp_sp_remove(struct pci_dev *pdev) {
 static int __init pp_sp_init(void) {
 	printk(KERN_INFO MOD_NAME ": pp_sp_init\n");
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
+	pp_sp_class = class_create(MOD_NAME);
+#else
 	pp_sp_class = class_create(THIS_MODULE, MOD_NAME);
+#endif
 	if (IS_ERR(pp_sp_class)) {
 		pr_err("Could not create class\n");
 		return PTR_ERR(pp_sp_class);
