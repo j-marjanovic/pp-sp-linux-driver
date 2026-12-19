@@ -29,6 +29,7 @@
 #include <linux/delay.h>
 #include <linux/ktime.h>
 #include <linux/uaccess.h>
+#include <linux/version.h>
 
 #include "pp_sp_pcie.h"
 
@@ -104,6 +105,7 @@ static int pp_sp_cdev_open(struct inode *inode, struct file *filp) {
 static long pp_sp_cdev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg) {
 	u64 t0, t1, td;
 	u64 throughput_mbps;
+	long wait_rc;
 	struct pp_sp_tx_cmd_resp cmd_resp;
 
 	struct pp_sp_data *data = filp->private_data;
@@ -115,15 +117,19 @@ static long pp_sp_cdev_ioctl(struct file *filp, unsigned int cmd, unsigned long 
 
 	switch (cmd) {
 	case PP_SP_IOCTL_GET_BUFFER:
-		copy_to_user((void*)arg, data->dma_buffer_virt, PP_SP_BUFFER_SIZE);
+		if (copy_to_user((void*)arg, data->dma_buffer_virt, PP_SP_BUFFER_SIZE))
+			return -EFAULT;
 		break;
 	case PP_SP_IOCTL_SET_BUFFER:
-		copy_from_user(data->dma_buffer_virt, (void*)arg, PP_SP_BUFFER_SIZE);
+		if (copy_from_user(data->dma_buffer_virt, (void*)arg, PP_SP_BUFFER_SIZE))
+			return -EFAULT;
 		break;
 	case PP_SP_IOCTL_START_TX:
-		copy_from_user(&cmd_resp, (void*)arg, sizeof(struct pp_sp_tx_cmd_resp));
+		if (copy_from_user(&cmd_resp, (void*)arg, sizeof(struct pp_sp_tx_cmd_resp)))
+			return -EFAULT;
 
-		if ((cmd_resp.size_bytes & 3) || (cmd_resp.size_bytes == 0)) {
+		if ((cmd_resp.size_bytes & 3) || (cmd_resp.size_bytes == 0) ||
+		    (cmd_resp.size_bytes > PP_SP_BUFFER_SIZE)) {
 			return -EINVAL;
 		}
 
@@ -133,20 +139,29 @@ static long pp_sp_cdev_ioctl(struct file *filp, unsigned int cmd, unsigned long 
 		iowrite32(cmd_resp.size_bytes, data->bar2 + 0x28);
 		iowrite32(cmd_resp.dir_wr_rd_n << 31, data->bar2 + 0x2c);
 
+		/* Arm the completion before starting, so a fast interrupt is not lost. */
+		data->irq_flag = 0;
 		t0 = ktime_get_ns();
 		iowrite32(0x1, data->bar2 + 0x14);
-		data->irq_flag = 0;
 
-		wait_event_interruptible_timeout(data->irq_wq, data->irq_flag != 0,
-				msecs_to_jiffies(10000));
-		// TODO: check return value from wait_...
-
+		wait_rc = wait_event_interruptible_timeout(data->irq_wq,
+				data->irq_flag != 0, msecs_to_jiffies(10000));
 		data->irq_flag = 0;
+		/*
+		 * On timeout or a signal the transfer may still be running; report
+		 * it instead of returning a duration. -EINTR, not -ERESTARTSYS, so
+		 * the call is not restarted and the DMA started a second time.
+		 */
+		if (wait_rc == 0)
+			return -ETIMEDOUT;
+		if (wait_rc < 0)
+			return -EINTR;
 
 		t1 = ktime_get_ns();
 		td = t1 - t0;
 		cmd_resp.duration_ns = td;
-		copy_to_user((void*)arg, &cmd_resp, sizeof(struct pp_sp_tx_cmd_resp));
+		if (copy_to_user((void*)arg, &cmd_resp, sizeof(struct pp_sp_tx_cmd_resp)))
+			return -EFAULT;
 		throughput_mbps = cmd_resp.size_bytes * 1000ULL / td;
 		// printk(KERN_DEBUG MOD_NAME ": elapsed time = %lld us\n", td / 1000);
 		// printk(KERN_DEBUG MOD_NAME ": throughput = %lld MBps\n", throughput_mbps);
@@ -170,16 +185,22 @@ int pp_sp_cdev_mmap(struct file *filp, struct vm_area_struct *vma) {
 	pr_debug(MOD_NAME ": mmap\n");
 
 	off = vma->vm_pgoff << PAGE_SHIFT;
+	if (off >= pci_resource_len(data->pdev, 0))
+		return -EINVAL;
+
 	phys = pci_resource_start(data->pdev, 0) + off;
 	vsize = vma->vm_end - vma->vm_start;
-	psize = pci_resource_end(data->pdev, 0) -
-		pci_resource_start(data->pdev, 0) + 1 - off;
+	psize = pci_resource_len(data->pdev, 0) - off;
 
 	if (vsize > psize)
 		return -EINVAL;
 
 	vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+	vm_flags_set(vma, VM_IO | VM_DONTEXPAND | VM_DONTDUMP);
+#else
 	vma->vm_flags |= VM_IO | VM_DONTEXPAND | VM_DONTDUMP;
+#endif
 
 	rc = io_remap_pfn_range(vma, vma->vm_start, phys >> PAGE_SHIFT,
 			vsize, vma->vm_page_prot);
@@ -216,11 +237,12 @@ int pp_sp_probe(struct pci_dev *pdev, const struct pci_device_id *id) {
 	int rc;
 	struct pp_sp_data *data = NULL;
 	struct device *dev = &pdev->dev;
+	struct device *char_dev;
 
 	printk(KERN_DEBUG MOD_NAME ": pp_sp_probe\n");
 
 	data = kzalloc(sizeof(struct pp_sp_data), GFP_KERNEL);
-	if (IS_ERR(data)) {
+	if (!data) {
 		dev_err(dev, "Failed to allocate mem for internal data\n");
 		return -ENOMEM;
 	}
@@ -235,55 +257,76 @@ int pp_sp_probe(struct pci_dev *pdev, const struct pci_device_id *id) {
 	rc = pci_enable_device(pdev);
 	if (unlikely(rc < 0)) {
 		dev_err(dev, "Failed to enable the device\n");
-		return rc;
-	}
-
-	pci_set_master(pdev);
-
-	rc = pci_enable_msi(pdev);
-	if (unlikely(rc < 0)) {
-		dev_err(dev, "pci_enable_msi failed\n");
-		goto fail_req_region;
-	}
-
-	rc = request_irq(pdev->irq, &pp_sp_isr, 0, MOD_NAME, data);
-	if (unlikely(rc < 0)) {
-		dev_err(dev, "request_irq failed\n");
-		goto fail_req_region;
+		goto fail_free_data;
 	}
 
 	rc = pci_request_region(pdev, 0, MOD_NAME);
 	if (unlikely(rc < 0)) {
 		dev_err(dev, "pci_request_region failed for bar 0\n");
-		goto fail_req_region;
+		goto fail_disable_device;
 	}
 
 	rc = pci_request_region(pdev, 2, MOD_NAME);
 	if (unlikely(rc < 0)) {
 		dev_err(dev, "pci_request_region failed for bar 2\n");
-		goto fail_req_region;
+		goto fail_release_bar0;
 	}
 
 	data->bar0_base = pci_resource_start(pdev, 0);
 	data->bar0_length = pci_resource_len(pdev, 0);
 	data->bar0 = ioremap(data->bar0_base, data->bar0_length);
+	if (!data->bar0) {
+		dev_err(dev, "ioremap failed for bar 0\n");
+		rc = -ENOMEM;
+		goto fail_release_bar2;
+	}
 
 	data->bar2_base = pci_resource_start(pdev, 2);
 	data->bar2_length = pci_resource_len(pdev, 2);
 	data->bar2 = ioremap(data->bar2_base, data->bar2_length);
+	if (!data->bar2) {
+		dev_err(dev, "ioremap failed for bar 2\n");
+		rc = -ENOMEM;
+		goto fail_unmap_bar0;
+	}
 
 	// DMA buffer
-	dma_set_coherent_mask(dev, DMA_BIT_MASK(64));
+	rc = dma_set_coherent_mask(dev, DMA_BIT_MASK(64));
+	if (rc) {
+		dev_err(dev, "dma_set_coherent_mask failed\n");
+		goto fail_unmap_bar2;
+	}
 	data->dma_buffer_virt = dma_alloc_coherent(dev, PP_SP_BUFFER_SIZE,
 			&data->dma_buffer_phys, GFP_KERNEL);
+	if (!data->dma_buffer_virt) {
+		dev_err(dev, "dma_alloc_coherent failed\n");
+		rc = -ENOMEM;
+		goto fail_unmap_bar2;
+	}
 	printk(KERN_DEBUG MOD_NAME ": DMA buffer virt = %p\n", data->dma_buffer_virt);
 	printk(KERN_DEBUG MOD_NAME ": DMA buffer phys = %llx\n", data->dma_buffer_phys);
+
+	// Bus mastering and the interrupt only once the BARs and buffer exist:
+	// the ISR writes to BAR2.
+	pci_set_master(pdev);
+
+	rc = pci_enable_msi(pdev);
+	if (unlikely(rc < 0)) {
+		dev_err(dev, "pci_enable_msi failed\n");
+		goto fail_clear_master;
+	}
+
+	rc = request_irq(pdev->irq, &pp_sp_isr, 0, MOD_NAME, data);
+	if (unlikely(rc < 0)) {
+		dev_err(dev, "request_irq failed\n");
+		goto fail_disable_msi;
+	}
 
 	// char device
 	rc = alloc_chrdev_region(&data->char_region, 0, 1, MOD_NAME);
 	if (rc < 0) {
 		dev_err(dev, "alloc_chrdev_region failed\n");
-		return rc;
+		goto fail_free_irq;
 	}
 
 	cdev_init(&data->cdev, &fops_user);
@@ -293,9 +336,13 @@ int pp_sp_probe(struct pci_dev *pdev, const struct pci_device_id *id) {
 		goto fail_unreg_ch_reg;
 	}
 
-
-	device_create(pp_sp_class, dev, data->char_region, NULL,
+	char_dev = device_create(pp_sp_class, dev, data->char_region, NULL,
 		MOD_NAME "_" "%s", pci_name(pdev));
+	if (IS_ERR(char_dev)) {
+		rc = PTR_ERR(char_dev);
+		dev_err(dev, "device_create failed\n");
+		goto fail_cdev_del;
+	}
 
 	return 0;
 
@@ -305,9 +352,35 @@ fail_cdev_del:
 fail_unreg_ch_reg:
 	unregister_chrdev_region(data->char_region, 1);
 
-fail_req_region:
+fail_free_irq:
+	free_irq(pdev->irq, data);
+
+fail_disable_msi:
+	pci_disable_msi(pdev);
+
+fail_clear_master:
 	pci_clear_master(pdev);
+	dma_free_coherent(dev, PP_SP_BUFFER_SIZE, data->dma_buffer_virt,
+			data->dma_buffer_phys);
+
+fail_unmap_bar2:
+	iounmap(data->bar2);
+
+fail_unmap_bar0:
+	iounmap(data->bar0);
+
+fail_release_bar2:
+	pci_release_region(pdev, 2);
+
+fail_release_bar0:
+	pci_release_region(pdev, 0);
+
+fail_disable_device:
 	pci_disable_device(pdev);
+
+fail_free_data:
+	dev_set_drvdata(dev, NULL);
+	kfree(data);
 	return rc;
 }
 
@@ -317,35 +390,47 @@ void pp_sp_remove(struct pci_dev *pdev) {
 
 	data = (struct pp_sp_data*)dev_get_drvdata(&pdev->dev);
 
+	device_destroy(pp_sp_class, data->char_region);
+	cdev_del(&data->cdev);
+	unregister_chrdev_region(data->char_region, 1);
+
 	free_irq(pdev->irq, data);
 	printk(KERN_DEBUG MOD_NAME ": interrupt count = %u\n",
 			atomic_read(&data->irq_count));
 
 	pci_disable_msi(pdev);
 
-	device_destroy(pp_sp_class, data->char_region);
-	cdev_del(&data->cdev);
-
+	// Stop bus mastering before the DMA buffer is freed.
+	pci_clear_master(pdev);
 	dma_free_coherent(&pdev->dev, PP_SP_BUFFER_SIZE, data->dma_buffer_virt,
 			data->dma_buffer_phys);
 
 	iounmap(data->bar0);
 	iounmap(data->bar2);
 	pci_release_regions(pdev);
-	pci_clear_master(pdev);
 	pci_disable_device(pdev);
 }
 
 static int __init pp_sp_init(void) {
+	int rc;
+
 	printk(KERN_INFO MOD_NAME ": pp_sp_init\n");
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
+	pp_sp_class = class_create(MOD_NAME);
+#else
 	pp_sp_class = class_create(THIS_MODULE, MOD_NAME);
+#endif
 	if (IS_ERR(pp_sp_class)) {
 		pr_err("Could not create class\n");
 		return PTR_ERR(pp_sp_class);
 	}
 
-	return pci_register_driver(&pci_drv);
+	rc = pci_register_driver(&pci_drv);
+	if (rc)
+		class_destroy(pp_sp_class);
+
+	return rc;
 }
 
 static void __exit pp_sp_exit(void) {
